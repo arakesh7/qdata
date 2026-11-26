@@ -4,7 +4,7 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 
-from qdata import DataReader
+from qdata import DataReader, Panel
 from qdata.providers.mock import MockProvider
 from qdata.sync import SyncEngine
 
@@ -321,3 +321,177 @@ def test_reader_multi_symbol_partial_missing(tmp_data_dir: Path):
     assert not res["SBIN"].empty
     assert res["NONEXISTENT_TICKER"].empty
     assert isinstance(res["NONEXISTENT_TICKER"], pd.DataFrame)
+
+
+def test_reader_load_panel_basic(tmp_data_dir: Path):
+    """Verify loading multiple symbols as a wide panel returns MultiIndex (field, symbol)."""
+    engine = SyncEngine(tmp_data_dir)
+    fixed_time = datetime(2026, 9, 25, 0, 0, tzinfo=timezone.utc)
+    mock = MockProvider(data_dir=tmp_data_dir, mock_latest_time=fixed_time)
+
+    engine.sync_dataset(mock, symbol="RELIANCE", timeframe="1d")
+    engine.sync_dataset(mock, symbol="TCS", timeframe="1d")
+
+    reader = DataReader(tmp_data_dir)
+    panel = reader.load_panel(["RELIANCE", "TCS"], timeframe="1d")
+
+    assert isinstance(panel, Panel)
+    assert isinstance(panel.index, pd.DatetimeIndex)
+    assert panel.index.name == "ts"
+    assert panel.index.is_monotonic_increasing
+    assert isinstance(panel.columns, pd.MultiIndex)
+    assert panel.columns.names == ["field", "symbol"]
+    assert set(panel.columns.levels[0]) == {"open", "high", "low", "close", "volume"}
+    assert list(panel.columns.levels[1]) == ["RELIANCE", "TCS"]
+
+    # Also test as_panel=False
+    raw_df = reader.load_panel(["RELIANCE", "TCS"], timeframe="1d", as_panel=False)
+    assert isinstance(raw_df, pd.DataFrame)
+
+    # Close matrix inspection
+    close_df = panel["close"]
+    assert isinstance(close_df, pd.DataFrame)
+    assert list(close_df.columns) == ["RELIANCE", "TCS"]
+    assert not close_df["RELIANCE"].isna().all()
+    assert not close_df["TCS"].isna().all()
+
+    # Compare values with individual load
+    single_rel = reader.load("RELIANCE", timeframe="1d")
+    pd.testing.assert_series_equal(close_df["RELIANCE"], single_rel["close"], check_names=False)
+
+
+def test_reader_load_panel_fields_filtering(tmp_data_dir: Path):
+    """Verify fields projection and string parsing for wide panel."""
+    engine = SyncEngine(tmp_data_dir)
+    fixed_time = datetime(2026, 9, 25, 0, 0, tzinfo=timezone.utc)
+    mock = MockProvider(data_dir=tmp_data_dir, mock_latest_time=fixed_time)
+
+    engine.sync_dataset(mock, symbol="RELIANCE", timeframe="1d")
+    engine.sync_dataset(mock, symbol="TCS", timeframe="1d")
+
+    reader = DataReader(tmp_data_dir)
+
+    # 1. Specific fields list
+    panel_sub = reader.load_panel(["RELIANCE", "TCS"], timeframe="1d", fields=["close", "volume"])
+    assert list(panel_sub.columns.levels[0]) == ["close", "volume"]
+    assert ("close", "RELIANCE") in panel_sub.columns
+    assert ("open", "RELIANCE") not in panel_sub.columns
+
+    # 2. String with single field
+    panel_single = reader.load_panel(["RELIANCE", "TCS"], timeframe="1d", fields="close")
+    assert ("close", "RELIANCE") in panel_single.columns
+    assert ("close", "TCS") in panel_single.columns
+    assert "close" in panel_single.columns
+
+    # 3. Comma-separated fields string
+    panel_csv = reader.load_panel(["RELIANCE", "TCS"], timeframe="1d", fields="open, close")
+    assert set(panel_csv.columns.levels[0]) == {"open", "close"}
+
+
+def test_reader_load_panel_dates(tmp_data_dir: Path):
+    """Verify start/end date bounds filtering."""
+    engine = SyncEngine(tmp_data_dir)
+    fixed_time = datetime(2026, 9, 25, 0, 0, tzinfo=timezone.utc)
+    mock = MockProvider(data_dir=tmp_data_dir, mock_latest_time=fixed_time)
+
+    engine.sync_dataset(mock, symbol="RELIANCE", timeframe="1d")
+    engine.sync_dataset(mock, symbol="TCS", timeframe="1d")
+
+    reader = DataReader(tmp_data_dir)
+
+    start_date = "2026-09-10"
+    end_date = "2026-09-20"
+
+    panel = reader.load_panel(
+        symbols=["RELIANCE", "TCS"],
+        timeframe="1d",
+        fields=["close"],
+        start=start_date,
+        end=end_date,
+    )
+
+    assert not panel.empty
+    assert panel.index.min() >= pd.to_datetime(start_date, utc=True)
+    assert panel.index.max() <= pd.to_datetime(end_date, utc=True)
+    assert ("close", "RELIANCE") in panel.columns
+    assert ("close", "TCS") in panel.columns
+
+
+def test_reader_load_panel_multi_field_structure(tmp_data_dir: Path):
+    """Verify wide panel MultiIndex columns consistently use (field, symbol) structure."""
+    engine = SyncEngine(tmp_data_dir)
+    fixed_time = datetime(2026, 9, 25, 0, 0, tzinfo=timezone.utc)
+    mock = MockProvider(data_dir=tmp_data_dir, mock_latest_time=fixed_time)
+
+    engine.sync_dataset(mock, symbol="RELIANCE", timeframe="1d")
+    engine.sync_dataset(mock, symbol="TCS", timeframe="1d")
+
+    reader = DataReader(tmp_data_dir)
+    panel = reader.load_panel(
+        ["RELIANCE", "TCS"],
+        timeframe="1d",
+        fields=["close", "open"],
+    )
+
+    assert panel.columns.names == ["field", "symbol"]
+    assert ("close", "RELIANCE") in panel.columns
+    assert ("open", "TCS") in panel.columns
+    assert list(panel["close"].columns) == ["RELIANCE", "TCS"]
+    assert list(panel["open"].columns) == ["RELIANCE", "TCS"]
+
+
+def test_reader_load_panel_partial_missing_and_empty(tmp_data_dir: Path):
+    """Verify panel loader preserves missing symbols as NaN columns and handles empty sets."""
+    engine = SyncEngine(tmp_data_dir)
+    fixed_time = datetime(2026, 9, 25, 0, 0, tzinfo=timezone.utc)
+    mock = MockProvider(data_dir=tmp_data_dir, mock_latest_time=fixed_time)
+
+    engine.sync_dataset(mock, symbol="RELIANCE", timeframe="1d")
+
+    reader = DataReader(tmp_data_dir)
+
+    # 1. Partial missing ticker
+    panel = reader.load_panel(["RELIANCE", "NONEXISTENT"], timeframe="1d", fields=["close"])
+    assert ("close", "RELIANCE") in panel.columns
+    assert ("close", "NONEXISTENT") in panel.columns
+    assert not panel[("close", "RELIANCE")].isna().all()
+    assert panel[("close", "NONEXISTENT")].isna().all()
+
+    # 2. Empty symbols list
+    panel_empty = reader.load_panel([], timeframe="1d")
+    assert panel_empty.empty
+    assert isinstance(panel_empty.index, pd.DatetimeIndex)
+
+    # 3. All nonexistent symbols
+    panel_all_missing = reader.load_panel(["GHOST1", "GHOST2"], timeframe="1d", fields=["close"])
+    assert panel_all_missing.empty
+    assert list(panel_all_missing.columns) == [("close", "GHOST1"), ("close", "GHOST2")]
+
+
+def test_top_level_load_panel_and_load_as_panel(tmp_data_dir: Path):
+    """Verify top-level qdata.load_panel function and reader.load(..., panel=True)."""
+    from qdata import load_panel
+
+    engine = SyncEngine(tmp_data_dir)
+    fixed_time = datetime(2026, 9, 25, 0, 0, tzinfo=timezone.utc)
+    mock = MockProvider(data_dir=tmp_data_dir, mock_latest_time=fixed_time)
+
+    engine.sync_dataset(mock, symbol="RELIANCE", timeframe="1d")
+    engine.sync_dataset(mock, symbol="TCS", timeframe="1d")
+
+    # 1. Top-level load_panel
+    p1 = load_panel(["RELIANCE", "TCS"], timeframe="1d", data_dir=tmp_data_dir)
+    assert isinstance(p1, Panel)
+    assert isinstance(p1.df, pd.DataFrame)
+
+    # 1b. Raw df flag
+    p1_raw = load_panel(["RELIANCE", "TCS"], timeframe="1d", data_dir=tmp_data_dir, as_panel=False)
+    assert isinstance(p1_raw, pd.DataFrame)
+    assert ("close", "RELIANCE") in p1.columns
+
+    # 2. reader.load with panel=True
+    reader = DataReader(tmp_data_dir)
+    p2 = reader.load(["RELIANCE", "TCS"], timeframe="1d", panel=True)
+    assert isinstance(p2, Panel)
+    assert isinstance(p2.df, pd.DataFrame)
+    assert ("close", "RELIANCE") in p2.columns

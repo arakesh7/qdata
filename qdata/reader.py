@@ -53,6 +53,147 @@ def _empty_result(
     return df
 
 
+class Panel:
+    """
+    Wide-panel cross-sectional market data container.
+    Provides fast, direct 2D matrix access (panel.open, panel.high, panel.low,
+    panel.close, panel.volume) while preserving the underlying aligned MultiIndex DataFrame.
+    """
+    def __init__(self, df: pd.DataFrame):
+        self._df = df
+        self._cache: Dict[str, pd.DataFrame] = {}
+
+    def _get_field(self, name: str) -> pd.DataFrame:
+        if name not in self._cache:
+            if isinstance(self._df.columns, pd.MultiIndex):
+                # Search case-insensitively in top level
+                matched = None
+                for lvl in self._df.columns.levels[0]:
+                    if str(lvl).lower() == name:
+                        matched = lvl
+                        break
+                if matched is not None:
+                    sub = self._df[matched].copy()
+                    sub.columns = sub.columns.str.upper()
+                    self._cache[name] = sub
+                else:
+                    self._cache[name] = pd.DataFrame(index=self._df.index)
+            else:
+                self._cache[name] = pd.DataFrame(index=self._df.index)
+        return self._cache[name]
+
+    @property
+    def open(self) -> pd.DataFrame:
+        """2D DataFrame [Dates x Symbols] for Open prices."""
+        return self._get_field("open")
+
+    @property
+    def high(self) -> pd.DataFrame:
+        """2D DataFrame [Dates x Symbols] for High prices."""
+        return self._get_field("high")
+
+    @property
+    def low(self) -> pd.DataFrame:
+        """2D DataFrame [Dates x Symbols] for Low prices."""
+        return self._get_field("low")
+
+    @property
+    def close(self) -> pd.DataFrame:
+        """2D DataFrame [Dates x Symbols] for Close prices."""
+        return self._get_field("close")
+
+    @property
+    def volume(self) -> pd.DataFrame:
+        """2D DataFrame [Dates x Symbols] for Volume."""
+        return self._get_field("volume")
+
+    @property
+    def turnover(self) -> pd.DataFrame:
+        """2D DataFrame [Dates x Symbols] for Turnover. Computes close * volume if missing."""
+        t = self._get_field("turnover")
+        if t.empty and not self.close.empty and not self.volume.empty:
+            t = self.close * self.volume
+            self._cache["turnover"] = t
+        return t
+
+    @property
+    def df(self) -> pd.DataFrame:
+        """The underlying MultiIndex DataFrame."""
+        return self._df
+
+    @property
+    def dates(self) -> pd.Index:
+        return self._df.index
+
+    @property
+    def symbols(self) -> List[str]:
+        if isinstance(self._df.columns, pd.MultiIndex):
+            return list(self._df.columns.get_level_values(1).unique())
+        return list(self._df.columns)
+
+    @property
+    def columns(self) -> pd.Index:
+        return self._df.columns
+
+    @property
+    def index(self) -> pd.Index:
+        return self._df.index
+
+    @property
+    def loc(self):
+        return self._df.loc
+
+    @property
+    def iloc(self):
+        return self._df.iloc
+
+    def __contains__(self, item) -> bool:
+        return item in self._df
+
+    def __len__(self) -> int:
+        return len(self._df)
+
+    @property
+    def shape(self) -> tuple:
+        return self._df.shape
+
+    @property
+    def empty(self) -> bool:
+        return self._df.empty
+
+    def __getitem__(self, key):
+        return self._df[key]
+
+    def to_parquet(self, path: Union[str, Path], **kwargs):
+        """Serialize the underlying MultiIndex DataFrame to parquet."""
+        return self._df.to_parquet(path, **kwargs)
+
+    def forward_returns(self, periods: int = 1, execution: str = "open_to_open") -> pd.DataFrame:
+        """
+        Compute point-in-time forward returns without lookahead bias.
+        execution modes: 'open_to_open', 'open_to_close', 'close_to_close'.
+        """
+        if execution == "open_to_open":
+            entry = self.open.shift(-1)
+            exit_price = self.open.shift(-(1 + periods))
+            return (exit_price / entry) - 1.0
+        elif execution == "open_to_close":
+            entry = self.open.shift(-1)
+            exit_price = self.close.shift(-periods)
+            return (exit_price / entry) - 1.0
+        elif execution == "close_to_close":
+            entry = self.close.shift(-1)
+            exit_price = self.close.shift(-(1 + periods))
+            return (exit_price / entry) - 1.0
+        else:
+            raise ValueError(f"Unknown execution mode: {execution}")
+
+    def __repr__(self) -> str:
+        sym_count = len(self.symbols)
+        date_count = len(self.dates)
+        return f"<qdata.Panel: {date_count} dates x {sym_count} symbols (OHLCV)>"
+
+
 class DataReader:
     """
     High-performance market data reader initialized with an explicit data directory.
@@ -231,13 +372,27 @@ class DataReader:
         tz: Optional[str] = None,
         set_index: bool = True,
         as_arrow: bool = False,
+        panel: bool = False,
+        as_panel: bool = False,
     ) -> Union[pd.DataFrame, pa.Table, Dict[str, Union[pd.DataFrame, pa.Table]]]:
         """
         High-performance market data loader for backtesting and quantitative research.
 
         When a single symbol string is passed, returns a pd.DataFrame (or pa.Table).
         When a sequence of symbols is passed, returns a Dict[str, pd.DataFrame / pa.Table].
+        If panel=True, returns a wide panel DataFrame.
         """
+        if panel or as_panel:
+            return self.load_panel(
+                symbols=symbol,
+                timeframe=timeframe,
+                fields=columns,
+                start=start,
+                end=end,
+                layer=layer,
+                tz=tz,
+            )
+
         # Fast path for single symbol
         if isinstance(symbol, str):
             return self._load_single(
@@ -281,6 +436,122 @@ class DataReader:
 
         return results
 
+    def load_panel(
+        self,
+        symbols: Union[str, Sequence[str]],
+        timeframe: str = "1d",
+        fields: Optional[Union[str, Sequence[str]]] = None,
+        start: Optional[Union[datetime, str, pd.Timestamp]] = None,
+        end: Optional[Union[datetime, str, pd.Timestamp]] = None,
+        layer: Optional[str] = None,
+        tz: Optional[str] = None,
+        as_panel: bool = True,
+    ) -> Union[Panel, pd.DataFrame]:
+        """
+        Load cross-sectional market data for multiple symbols into a wide panel.
+
+        Parameters:
+        -----------
+        symbols : Union[str, Sequence[str]]
+            List of ticker symbols (or single string / comma-separated string).
+        timeframe : str
+            Bar timeframe (e.g. '1d', '1min'). Defaults to '1d'.
+        fields : Optional[Union[str, Sequence[str]]]
+            Column fields to load (e.g. ['open', 'high', 'low', 'close', 'volume'] or 'close').
+            Defaults to all canonical OHLCV fields.
+        start : Optional[Union[datetime, str, pd.Timestamp]]
+            Start datetime bound (inclusive).
+        end : Optional[Union[datetime, str, pd.Timestamp]]
+            End datetime bound (inclusive).
+        layer : Optional[str]
+            Storage layer ('raw' or 'adjusted'). Defaults to reader's layer.
+        tz : Optional[str]
+            Target timezone string (e.g. 'Asia/Kolkata', 'IST', 'UTC').
+        as_panel : bool
+            If True (default), returns a `Panel` instance providing `.close`, `.open`, `.volume` access.
+            If False, returns raw MultiIndex `pd.DataFrame`.
+
+        Returns:
+        --------
+        Union[Panel, pd.DataFrame]
+        """
+        target_tz = "Asia/Kolkata" if tz and tz.upper() == "IST" else tz
+        norm_tf = normalize_timeframe(timeframe)
+        target_layer = layer or self.layer
+
+        # Parse symbols
+        if isinstance(symbols, str):
+            sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+        else:
+            sym_list = [str(s).strip().upper() for s in symbols if str(s).strip()]
+        sym_list = list(dict.fromkeys(sym_list))
+
+        # Parse fields
+        if fields is None:
+            field_list = [c for c in CANONICAL_COLUMNS if c not in ("ts", "provider", "ingested_at")]
+        elif isinstance(fields, str):
+            field_list = [f.strip().lower() for f in fields.split(",") if f.strip()]
+        else:
+            field_list = [str(f).strip().lower() for f in fields if str(f).strip()]
+        field_list = [f for f in field_list if f != "ts"]
+        if not field_list:
+            field_list = [c for c in CANONICAL_COLUMNS if c not in ("ts", "provider", "ingested_at")]
+        field_list = list(dict.fromkeys(field_list))
+
+        # Expected columns MultiIndex (field, symbol)
+        expected_cols = pd.MultiIndex.from_tuples(
+            [(f, s) for f in field_list for s in sym_list],
+            names=["field", "symbol"],
+        )
+
+        if not sym_list:
+            empty_idx = pd.DatetimeIndex([], name="ts", tz=target_tz or "UTC")
+            return pd.DataFrame(index=empty_idx, columns=expected_cols)
+
+        # Parallel load single symbol streams
+        max_workers = min(16, max(1, len(sym_list)))
+        load_cols = list(field_list)
+        if "ts" not in load_cols:
+            load_cols.insert(0, "ts")
+
+        dfs: Dict[str, pd.DataFrame] = {}
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_sym = {
+                executor.submit(
+                    self._load_single,
+                    symbol=sym,
+                    timeframe=norm_tf,
+                    start=start,
+                    end=end,
+                    columns=load_cols,
+                    layer=target_layer,
+                    tz=tz,
+                    set_index=True,
+                    as_arrow=False,
+                ): sym
+                for sym in sym_list
+            }
+            for fut in future_to_sym:
+                sym = future_to_sym[fut]
+                dfs[sym] = fut.result()
+
+        # Combine into wide panel
+        valid_dfs = {s: d for s, d in dfs.items() if d is not None and not d.empty}
+        if valid_dfs:
+            # Concat with keys=symbol -> MultiIndex: (symbol, field)
+            merged = pd.concat(valid_dfs, axis=1)
+            merged.columns.names = ["symbol", "field"]
+            merged = merged.swaplevel(axis=1)
+            merged.columns.names = ["field", "symbol"]
+            panel = merged.reindex(columns=expected_cols)
+        else:
+            empty_idx = pd.DatetimeIndex([], name="ts", tz=target_tz or "UTC")
+            panel = pd.DataFrame(index=empty_idx, columns=expected_cols)
+
+        panel = panel.sort_index()
+        panel.index.name = "ts"
+        return Panel(panel) if as_panel else panel
+
     def list_symbols(self, layer: Optional[str] = None) -> List[str]:
         """List all symbols stored in this data directory."""
         target_layer = layer or self.layer
@@ -308,4 +579,34 @@ class DataReader:
         return self.catalog.get_dataset(symbol, timeframe, layer=target_layer)
 
 
-__all__ = ["DataReader"]
+def load_panel(
+    symbols: Union[str, Sequence[str]],
+    timeframe: str = "1d",
+    fields: Optional[Union[str, Sequence[str]]] = None,
+    start: Optional[Union[datetime, str, pd.Timestamp]] = None,
+    end: Optional[Union[datetime, str, pd.Timestamp]] = None,
+    layer: Optional[str] = None,
+    tz: Optional[str] = None,
+    data_dir: Optional[Union[str, Path]] = None,
+    reader: Optional[DataReader] = None,
+    as_panel: bool = True,
+) -> Union[Panel, pd.DataFrame]:
+    """
+    Load cross-sectional market data for multiple symbols into a wide Panel.
+
+    Convenience function that instantiates a DataReader and delegates to DataReader.load_panel.
+    """
+    r = reader or DataReader(data_dir=data_dir, layer=layer or "raw")
+    return r.load_panel(
+        symbols=symbols,
+        timeframe=timeframe,
+        fields=fields,
+        start=start,
+        end=end,
+        layer=layer,
+        tz=tz,
+        as_panel=as_panel,
+    )
+
+
+__all__ = ["DataReader", "load_panel", "Panel"]
