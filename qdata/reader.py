@@ -9,7 +9,7 @@ pushdown to deliver sub-millisecond data loading without global state.
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import pandas as pd
 import pyarrow as pa
@@ -223,9 +223,30 @@ class DataReader:
 
         self.layer = layer
         self.catalog = CatalogManager(self.data_dir)
+        self._datasets_cache: Optional[Dict[Tuple[str, str, str], Dict[str, Any]]] = None
 
     def __repr__(self) -> str:
         return f"DataReader(data_dir='{self.data_dir}', layer='{self.layer}')"
+
+    def clear_cache(self) -> None:
+        """Clear cached catalog metadata."""
+        self._datasets_cache = None
+
+    def _get_dataset_meta(self, symbol: str, timeframe: str, layer: str) -> Optional[Dict[str, Any]]:
+        """Cached lookup for dataset metadata to eliminate N+1 disk reads in multi-symbol queries."""
+        if self._datasets_cache is None:
+            df = self.catalog.list_datasets()
+            cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+            if not df.empty:
+                for _, row in df.iterrows():
+                    key = (
+                        str(row["symbol"]).upper(),
+                        normalize_timeframe(str(row["timeframe"])),
+                        str(row["layer"]).lower(),
+                    )
+                    cache[key] = row.to_dict()
+            self._datasets_cache = cache
+        return self._datasets_cache.get((symbol.upper(), normalize_timeframe(timeframe), layer.lower()))
 
     def _resolve_partition_files(
         self,
@@ -249,10 +270,10 @@ class DataReader:
         if not base_dir.exists():
             return []
 
-        # If bounds are unspecified, consult bound catalog first
+        # If bounds are unspecified, consult bound catalog first (cached to avoid N+1 disk reads)
         if start_dt is None or end_dt is None:
             try:
-                cat_ds = self.catalog.get_dataset(sym, norm_tf, layer=layer)
+                cat_ds = self._get_dataset_meta(sym, norm_tf, layer)
                 if cat_ds:
                     if start_dt is None and cat_ds.get("start_ts") is not None:
                         start_dt = pd.to_datetime(cat_ds["start_ts"], utc=True)
@@ -343,11 +364,16 @@ class DataReader:
             return table
 
         # Pandas formatting
-        df = table.to_pandas().sort_values("ts")
+        df = table.to_pandas()
         if "ts" in df.columns:
+            if not df["ts"].is_monotonic_increasing:
+                df = df.sort_values("ts")
+
             if norm_tf == "1d":
-                dates = pd.to_datetime(df["ts"].dt.strftime("%Y-%m-%d"))
-                df["ts"] = dates.dt.tz_localize(target_tz or "UTC")
+                if target_tz and target_tz != "UTC":
+                    df["ts"] = df["ts"].dt.tz_localize(None).dt.normalize().dt.tz_localize(target_tz)
+                else:
+                    df["ts"] = df["ts"].dt.normalize()
             elif target_tz:
                 df["ts"] = df["ts"].dt.tz_convert(target_tz)
 
@@ -356,14 +382,21 @@ class DataReader:
                 df.index.name = "ts"
                 if columns and "ts" not in columns:
                     df = df[[c for c in columns if c in df.columns]]
-            else:
-                df = df.reset_index(drop=True)
 
         return df
 
+    def get_universe(self, name: str) -> List[str]:
+        """Retrieve constituent symbols for a universe from catalog."""
+        return self.catalog.get_universe_symbols(name)
+
+    def list_universes(self) -> List[Dict[str, Any]]:
+        """List all universes available in the catalog."""
+        return self.catalog.list_universes()
+
     def load(
         self,
-        symbol: Union[str, Sequence[str]],
+        symbol: Optional[Union[str, Sequence[str]]] = None,
+        universe: Optional[str] = None,
         timeframe: str = "1min",
         start: Optional[Union[datetime, str, pd.Timestamp]] = None,
         end: Optional[Union[datetime, str, pd.Timestamp]] = None,
@@ -380,8 +413,17 @@ class DataReader:
 
         When a single symbol string is passed, returns a pd.DataFrame (or pa.Table).
         When a sequence of symbols is passed, returns a Dict[str, pd.DataFrame / pa.Table].
+        If universe is passed, expands universe constituents from catalog.
         If panel=True, returns a wide panel DataFrame.
         """
+        if universe:
+            univ_symbols = self.get_universe(universe)
+            if not univ_symbols:
+                raise ValueError(f"Universe '{universe}' not found or contains no symbols in catalog.")
+            symbol = univ_symbols
+        elif symbol is None:
+            raise ValueError("Either 'symbol' or 'universe' must be specified.")
+
         if panel or as_panel:
             return self.load_panel(
                 symbols=symbol,
@@ -438,7 +480,8 @@ class DataReader:
 
     def load_panel(
         self,
-        symbols: Union[str, Sequence[str]],
+        symbols: Optional[Union[str, Sequence[str]]] = None,
+        universe: Optional[str] = None,
         timeframe: str = "1d",
         fields: Optional[Union[str, Sequence[str]]] = None,
         start: Optional[Union[datetime, str, pd.Timestamp]] = None,
@@ -452,8 +495,10 @@ class DataReader:
 
         Parameters:
         -----------
-        symbols : Union[str, Sequence[str]]
+        symbols : Optional[Union[str, Sequence[str]]]
             List of ticker symbols (or single string / comma-separated string).
+        universe : Optional[str]
+            Universe name to expand constituents from catalog.
         timeframe : str
             Bar timeframe (e.g. '1d', '1min'). Defaults to '1d'.
         fields : Optional[Union[str, Sequence[str]]]
@@ -478,6 +523,15 @@ class DataReader:
         target_tz = "Asia/Kolkata" if tz and tz.upper() == "IST" else tz
         norm_tf = normalize_timeframe(timeframe)
         target_layer = layer or self.layer
+
+        # Parse universe or symbols
+        if universe:
+            univ_symbols = self.get_universe(universe)
+            if not univ_symbols:
+                raise ValueError(f"Universe '{universe}' not found or contains no symbols in catalog.")
+            symbols = univ_symbols
+        elif symbols is None:
+            raise ValueError("Either 'symbols' or 'universe' must be specified.")
 
         # Parse symbols
         if isinstance(symbols, str):

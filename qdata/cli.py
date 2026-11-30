@@ -31,6 +31,7 @@ from qdata.store import (
     read_partition_parquet,
 )
 from qdata.sync import SyncEngine
+from qdata.universes import INBUILT_UNIVERSES, update_inbuilt_universe
 
 app = typer.Typer(
     name="qdata",
@@ -38,10 +39,12 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 catalog_app = typer.Typer(help="Inspect and manage the data catalog.", no_args_is_help=True)
+universe_app = typer.Typer(help="Manage asset universes and stock groupings.", no_args_is_help=True)
 auth_app = typer.Typer(help="Manage provider authentication and credentials.", no_args_is_help=True)
 rebuild_app = typer.Typer(help="Rebuild derived layers.", no_args_is_help=True)
 
 app.add_typer(catalog_app, name="catalog")
+app.add_typer(universe_app, name="universe")
 app.add_typer(auth_app, name="auth")
 app.add_typer(rebuild_app, name="rebuild")
 
@@ -170,14 +173,24 @@ def parse_symbols_from_str(symbols_input: Union[str, Sequence[str]]) -> List[str
 def parse_symbols(
     symbol: Optional[Union[str, Sequence[str]]] = None,
     symbols_file: Optional[Union[str, Path]] = None,
+    universe: Optional[str] = None,
+    catalog: Optional[CatalogManager] = None,
 ) -> Optional[List[str]]:
     """
     Aggregate, sanitize, and deduplicate symbols from CLI arguments
-    (string, list, or file), preserving original input order.
+    (string, list, file, or universe), preserving original input order.
     """
     file_symbols = read_symbols_from_file(symbols_file) if symbols_file else []
     cli_symbols = parse_symbols_from_str(symbol) if symbol else []
-    combined = file_symbols + cli_symbols
+    univ_symbols = []
+    if universe:
+        if not catalog:
+            raise ValueError("CatalogManager required to resolve universe.")
+        univ_symbols = catalog.get_universe_symbols(universe)
+        if not univ_symbols:
+            raise ValueError(f"Universe '{universe}' not found or contains no symbols in catalog.")
+
+    combined = file_symbols + cli_symbols + univ_symbols
 
     return list(dict.fromkeys(combined)) if combined else None
 
@@ -199,6 +212,12 @@ def sync_cmd(
         readable=True,
         help="Path to CSV or text file containing symbols (one per line).",
     ),
+    universe: Optional[str] = typer.Option(
+        None,
+        "--universe",
+        "-u",
+        help="Universe name to expand and sync (e.g. nifty50, tech_picks).",
+    ),
     timeframe: str = typer.Option("1min", "--timeframe", help="Timeframe (1min, 1d)."),
     start: Optional[str] = typer.Option(None, "--start", help="Start date (YYYY-MM-DD or ISO string)."),
     end: Optional[str] = typer.Option(None, "--end", help="End date (YYYY-MM-DD or ISO string)."),
@@ -211,10 +230,16 @@ def sync_cmd(
     settings = get_settings(override_data_dir=data_dir)
     """Sync market data from provider, validate, and atomically merge into open partition."""
     engine = SyncEngine(settings.data_dir)
+    catalog = CatalogManager(settings.data_dir)
 
     # AMFI and Upstox V2 only provide daily data; default 1min to 1d automatically for convenience
     actual_tf = "1d" if provider.lower() in ("amfi", "upstox") and timeframe == "1min" else timeframe
-    target_symbols = parse_symbols(symbol=symbol, symbols_file=symbols_file)
+    try:
+        target_symbols = parse_symbols(symbol=symbol, symbols_file=symbols_file, universe=universe, catalog=catalog)
+    except ValueError as e:
+        err_msg = {"error": "invalid_universe", "message": str(e)}
+        output(err_msg, json_out, lambda: err_console.print(f"[bold red]Universe Error:[/bold red] {e}"))
+        raise typer.Exit(code=1)
 
     try:
         results = engine.sync(
@@ -404,6 +429,288 @@ def catalog_show_cmd(
         console.print(part_table)
 
     output(data_res, json_out, render)
+    raise typer.Exit(code=0)
+
+
+# ---------------------------------------------------------
+# qdata universe commands
+# ---------------------------------------------------------
+@universe_app.command(name="list")
+def universe_list_cmd(
+    data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Path to data directory."),
+    json_out: bool = typer.Option(False, "--json", help="Output JSON format."),
+):
+    """List all universes in the catalog and available inbuilt presets."""
+    settings = get_settings(override_data_dir=data_dir)
+    catalog = CatalogManager(settings.data_dir)
+    universes = catalog.list_universes()
+
+    data_res = {
+        "universes": universes,
+        "supported_inbuilt": list(INBUILT_UNIVERSES.keys()),
+    }
+
+    def render():
+        if not universes:
+            console.print("[dim]No universes found in catalog. Create one with 'qdata universe create' or update an inbuilt index with 'qdata universe update <name> --force'.[/dim]")
+        else:
+            table = Table(title="Universes in Catalog")
+            table.add_column("Name", style="cyan")
+            table.add_column("Type", style="magenta")
+            table.add_column("Source", style="blue")
+            table.add_column("Count", justify="right")
+            table.add_column("Last Updated", style="dim")
+            for u in universes:
+                table.add_row(
+                    str(u["name"]),
+                    str(u["type"]),
+                    str(u["source"]),
+                    str(u["count"]),
+                    str(u.get("updated_at", "")),
+                )
+            console.print(table)
+
+        console.print("\n[bold]Supported Inbuilt Indices:[/bold] " + ", ".join(INBUILT_UNIVERSES.keys()))
+
+    output(data_res, json_out, render)
+    raise typer.Exit(code=0)
+
+
+@universe_app.command(name="show")
+def universe_show_cmd(
+    name: str = typer.Argument(..., help="Universe name"),
+    data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Path to data directory."),
+    json_out: bool = typer.Option(False, "--json", help="Output JSON format."),
+):
+    """Show details and constituent symbols for a universe."""
+    settings = get_settings(override_data_dir=data_dir)
+    catalog = CatalogManager(settings.data_dir)
+    info = catalog.get_universe_info(name)
+    if not info:
+        err_msg = {"error": "not_found", "message": f"Universe '{name}' not found."}
+        output(err_msg, json_out, lambda: err_console.print(f"[bold red]Not Found:[/bold red] {err_msg['message']}"))
+        raise typer.Exit(code=1)
+
+    def render():
+        console.print(Panel(f"Universe: [bold cyan]{info['name']}[/bold cyan] ({info['type']})", title="Universe Details"))
+        grid = Table.grid(padding=(0, 2))
+        grid.add_column(style="bold")
+        grid.add_column()
+        grid.add_row("Type:", str(info["type"]))
+        grid.add_row("Source:", str(info["source"]))
+        grid.add_row("Constituents:", str(info["count"]))
+        grid.add_row("Updated At:", str(info["updated_at"]))
+        console.print(grid)
+        console.print("\n[bold]Constituent Symbols:[/bold]")
+        console.print(", ".join(info["symbols"]))
+
+    output(info, json_out, render)
+    raise typer.Exit(code=0)
+
+
+@universe_app.command(name="create")
+def universe_create_cmd(
+    name: str = typer.Argument(..., help="Universe name"),
+    symbols: Optional[str] = typer.Option(None, "--symbols", "-s", help="Comma-separated ticker symbols (e.g. TCS,INFY,RELIANCE)."),
+    symbols_file: Optional[Path] = typer.Option(
+        None,
+        "--symbols-file",
+        "-f",
+        exists=True,
+        file_okay=True,
+        dir_okay=False,
+        readable=True,
+        help="Path to CSV or text file containing symbols (one per line).",
+    ),
+    data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Path to data directory."),
+    json_out: bool = typer.Option(False, "--json", help="Output JSON format."),
+):
+    """Create a new custom universe."""
+    settings = get_settings(override_data_dir=data_dir)
+    catalog = CatalogManager(settings.data_dir)
+    sym_list = parse_symbols(symbol=symbols, symbols_file=symbols_file)
+    if not sym_list:
+        err_msg = {"error": "invalid_input", "message": "No valid symbols provided. Use --symbols or --symbols-file."}
+        output(err_msg, json_out, lambda: err_console.print(f"[bold red]Error:[/bold red] {err_msg['message']}"))
+        raise typer.Exit(code=1)
+
+    catalog.save_universe(
+        universe_name=name,
+        symbols=sym_list,
+        universe_type="custom",
+        source="user",
+    )
+    result = {
+        "status": "created",
+        "universe": name,
+        "count": len(sym_list),
+        "symbols": sym_list,
+    }
+
+    def render():
+        console.print(f"[green]Successfully created custom universe '[bold]{name}[/bold]' with {len(sym_list)} symbols.[/green]")
+        console.print(", ".join(sym_list))
+
+    output(result, json_out, render)
+    raise typer.Exit(code=0)
+
+
+@universe_app.command(name="add")
+def universe_add_cmd(
+    name: str = typer.Argument(..., help="Universe name"),
+    symbols: Optional[str] = typer.Option(None, "--symbols", "-s", help="Comma-separated ticker symbols to add."),
+    symbols_file: Optional[Path] = typer.Option(
+        None,
+        "--symbols-file",
+        "-f",
+        exists=True,
+        file_okay=True,
+        dir_okay=False,
+        readable=True,
+        help="Path to CSV or text file containing symbols to add (one per line).",
+    ),
+    data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Path to data directory."),
+    json_out: bool = typer.Option(False, "--json", help="Output JSON format."),
+):
+    """Add symbols to an existing universe."""
+    settings = get_settings(override_data_dir=data_dir)
+    catalog = CatalogManager(settings.data_dir)
+    sym_list = parse_symbols(symbol=symbols, symbols_file=symbols_file)
+    if not sym_list:
+        err_msg = {"error": "invalid_input", "message": "No valid symbols provided. Use --symbols or --symbols-file."}
+        output(err_msg, json_out, lambda: err_console.print(f"[bold red]Error:[/bold red] {err_msg['message']}"))
+        raise typer.Exit(code=1)
+
+    try:
+        updated = catalog.add_symbols_to_universe(name, sym_list)
+    except ValueError as e:
+        err_msg = {"error": "not_found", "message": str(e)}
+        output(err_msg, json_out, lambda: err_console.print(f"[bold red]Error:[/bold red] {e}"))
+        raise typer.Exit(code=1)
+
+    result = {
+        "status": "symbols_added",
+        "universe": name,
+        "count": len(updated),
+        "symbols": updated,
+    }
+
+    def render():
+        console.print(f"[green]Added symbols to universe '[bold]{name}[/bold]'. Total constituents: {len(updated)}.[/green]")
+        console.print(", ".join(updated))
+
+    output(result, json_out, render)
+    raise typer.Exit(code=0)
+
+
+@universe_app.command(name="remove")
+def universe_remove_cmd(
+    name: str = typer.Argument(..., help="Universe name"),
+    symbols: Optional[str] = typer.Option(None, "--symbols", "-s", help="Comma-separated ticker symbols to remove."),
+    symbols_file: Optional[Path] = typer.Option(
+        None,
+        "--symbols-file",
+        "-f",
+        exists=True,
+        file_okay=True,
+        dir_okay=False,
+        readable=True,
+        help="Path to CSV or text file containing symbols to remove (one per line).",
+    ),
+    data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Path to data directory."),
+    json_out: bool = typer.Option(False, "--json", help="Output JSON format."),
+):
+    """Remove symbols from an existing universe."""
+    settings = get_settings(override_data_dir=data_dir)
+    catalog = CatalogManager(settings.data_dir)
+    sym_list = parse_symbols(symbol=symbols, symbols_file=symbols_file)
+    if not sym_list:
+        err_msg = {"error": "invalid_input", "message": "No valid symbols provided. Use --symbols or --symbols-file."}
+        output(err_msg, json_out, lambda: err_console.print(f"[bold red]Error:[/bold red] {err_msg['message']}"))
+        raise typer.Exit(code=1)
+
+    try:
+        updated = catalog.remove_symbols_from_universe(name, sym_list)
+    except ValueError as e:
+        err_msg = {"error": "not_found", "message": str(e)}
+        output(err_msg, json_out, lambda: err_console.print(f"[bold red]Error:[/bold red] {e}"))
+        raise typer.Exit(code=1)
+
+    result = {
+        "status": "symbols_removed",
+        "universe": name,
+        "count": len(updated),
+        "symbols": updated,
+    }
+
+    def render():
+        console.print(f"[green]Removed symbols from universe '[bold]{name}[/bold]'. Remaining: {len(updated)}.[/green]")
+        console.print(", ".join(updated))
+
+    output(result, json_out, render)
+    raise typer.Exit(code=0)
+
+
+@universe_app.command(name="update")
+def universe_update_cmd(
+    name: str = typer.Argument(..., help="Inbuilt universe name (e.g. nifty50, nifty500)"),
+    force: bool = typer.Option(False, "--force", "-F", help="Force refresh constituents from upstream exchange."),
+    data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Path to data directory."),
+    json_out: bool = typer.Option(False, "--json", help="Output JSON format."),
+):
+    """Fetch and update constituents for an inbuilt index from upstream exchange."""
+    settings = get_settings(override_data_dir=data_dir)
+    catalog = CatalogManager(settings.data_dir)
+    try:
+        updated = update_inbuilt_universe(catalog, name, force=force)
+    except ValueError as e:
+        err_msg = {"error": "update_failed", "message": str(e)}
+        output(err_msg, json_out, lambda: err_console.print(f"[bold red]Error:[/bold red] {e}"))
+        raise typer.Exit(code=1)
+    except Exception as e:
+        err_msg = {"error": "fetch_failed", "message": f"Network or parsing error fetching '{name}': {e}"}
+        output(err_msg, json_out, lambda: err_console.print(f"[bold red]Fetch Failed:[/bold red] {e}"))
+        raise typer.Exit(code=1)
+
+    result = {
+        "status": "updated",
+        "universe": name,
+        "count": len(updated),
+        "symbols": updated,
+    }
+
+    def render():
+        console.print(f"[green]Successfully updated inbuilt universe '[bold]{name}[/bold]' ({len(updated)} constituents).[/green]")
+        console.print(", ".join(updated))
+
+    output(result, json_out, render)
+    raise typer.Exit(code=0)
+
+
+@universe_app.command(name="delete")
+def universe_delete_cmd(
+    name: str = typer.Argument(..., help="Universe name"),
+    data_dir: Optional[Path] = typer.Option(None, "--data-dir", help="Path to data directory."),
+    json_out: bool = typer.Option(False, "--json", help="Output JSON format."),
+):
+    """Delete a universe from the catalog."""
+    settings = get_settings(override_data_dir=data_dir)
+    catalog = CatalogManager(settings.data_dir)
+    deleted = catalog.delete_universe(name)
+    if not deleted:
+        err_msg = {"error": "not_found", "message": f"Universe '{name}' not found."}
+        output(err_msg, json_out, lambda: err_console.print(f"[bold red]Not Found:[/bold red] {err_msg['message']}"))
+        raise typer.Exit(code=1)
+
+    result = {
+        "status": "deleted",
+        "universe": name,
+    }
+
+    def render():
+        console.print(f"[green]Deleted universe '[bold]{name}[/bold]'.[/green]")
+
+    output(result, json_out, render)
     raise typer.Exit(code=0)
 
 
